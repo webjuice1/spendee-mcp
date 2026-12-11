@@ -94,6 +94,35 @@ def spendee_create_category(
 
 
 @mcp.tool()
+def spendee_update_transaction(
+    transaction_id: str | int,
+    category: str | None = None,
+    category_id: str | int | None = None,
+    note: str | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Update an existing Spendee transaction's category and/or note.
+
+    Reads the transaction first and sends the full object back so amount, date,
+    wallet, currency, and any unspecified note stay unchanged. Pass dry_run=true
+    to inspect before/after without writing. Disabled unless SPENDEE_ALLOW_WRITES=true
+    or SPENDEE_READ_ONLY=false. Pending and transfer transactions cannot be edited.
+    After a write, returns the transaction as Spendee reports it.
+    """
+
+    def run() -> dict[str, Any]:
+        return get_client().update_transaction(
+            transaction_id,
+            category=category,
+            category_id=category_id,
+            note=note,
+            dry_run=dry_run,
+        )
+
+    return _guard_write(run)
+
+
+@mcp.tool()
 def spendee_get_transactions(
     wallet_id: str | None = None,
     wallet: str | None = None,

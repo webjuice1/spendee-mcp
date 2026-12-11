@@ -134,5 +134,30 @@ def test_review_transactions_returns_compact_ui_fields():
             "label": "AI, Software",
             "type": "REGULAR",
             "id": "tx1",
+            "category_id": None,
+            "wallet_id": None,
         }
     ]
+
+
+def test_review_transactions_exposes_transaction_and_category_ids():
+    result = review_transactions(
+        [
+            {
+                "id": 77,
+                "category_id": 9,
+                "wallet_id": 123,
+                "start_date": "2026-10-21 00:00:00",
+                "amount": -12.5,
+                "currency": "EUR",
+                "category_name": "Business exp",
+                "note_text": "Coffee",
+                "wallet_name": "BOI - Webjuice",
+                "type": "REGULAR",
+            }
+        ]
+    )
+
+    assert result[0]["id"] == 77
+    assert result[0]["category_id"] == 9
+    assert result[0]["wallet_id"] == 123
