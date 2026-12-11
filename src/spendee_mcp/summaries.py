@@ -194,6 +194,8 @@ def review_transactions(
                 "label": ", ".join(labels) if labels else None,
                 "type": txn.get("type"),
                 "id": txn.get("id"),
+                "category_id": txn.get("category_id") or txn.get("categoryId"),
+                "wallet_id": txn.get("wallet_id") or txn.get("walletId"),
             }
         )
     return rows

@@ -142,6 +142,59 @@ class SpendeeReadOnlyClient:
         result = self._call("wallet_create_category", **kwargs)
         return self._created_category(result, name=cleaned, type=kind)
 
+    def update_transaction(
+        self,
+        transaction_id: str | int,
+        *,
+        category: str | None = None,
+        category_id: str | int | None = None,
+        note: str | None = None,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Update a transaction's category and/or note via ``v1.5/wallet-update-transaction``.
+
+        Reads the existing row first and sends the full write payload back so amount,
+        date, wallet, currency, and any unspecified note stay exactly as Spendee stored
+        them. The unofficial ``spendee`` package does not implement this endpoint, so
+        this adapter POSTs it through the same ``Session.post`` the wrapper uses for
+        create. Pending and transfer rows are rejected before any write.
+        """
+
+        self._require_writes()
+        if category is None and category_id is None and note is None:
+            raise SpendeeClientError("Provide category, category_id, or note.")
+
+        original = self.get_transaction(transaction_id)
+        _reject_uneditable_transaction(original)
+
+        next_category_id = original.get("category_id") or original.get("categoryId")
+        if category is not None or category_id is not None:
+            resolved_category = self._resolve_row(
+                self.list_categories(),
+                name=category,
+                id_value=category_id,
+                kind="category",
+            )
+            next_category_id = _as_int_id(
+                resolved_category.get("id") or resolved_category.get("category_id"),
+                kind="category",
+            )
+        payload = build_update_transaction_payload(original, category_id=next_category_id, note=note)
+
+        if dry_run:
+            predicted = _without_enrichment(original)
+            predicted["category_id"] = payload.get("category_id")
+            if "note" in payload:
+                predicted["note"] = payload["note"]
+            return {
+                "dry_run": True,
+                "before": original,
+                "after": self.enrich_transactions([predicted])[0],
+            }
+
+        self._call("post", url="wallet-update-transaction", version="v1.5", json=payload)
+        return self.get_transaction(payload.get("id") or transaction_id)
+
     def get_wallet_transactions(self, wallet_id: str | int, limit: int | None = None) -> list[dict[str, Any]]:
         # Upstream `spendee.wallet_get_transactions` does not accept wallet_id;
         # despite the name it returns transactions across wallets and only accepts
@@ -161,6 +214,15 @@ class SpendeeReadOnlyClient:
             kwargs["limit"] = limit_per_wallet
         result = self._call("wallet_get_transactions", **kwargs)
         return self.enrich_transactions(_as_list(result))
+
+    def get_transaction(self, transaction_id: str | int) -> dict[str, Any]:
+        ident = str(transaction_id).strip()
+        if not ident:
+            raise SpendeeClientError("Transaction id is required.")
+        for txn in self.get_all_transactions():
+            if str(txn.get("id") or txn.get("transaction_id") or "") == ident:
+                return txn
+        raise SpendeeClientError(f"Transaction not found: {ident}")
 
     def enrich_transactions(self, transactions: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Add Spendee UI fields to raw transaction rows.
@@ -297,6 +359,107 @@ def _parse_start_date(value: str | None) -> datetime | None:
         except ValueError:
             continue
     raise SpendeeClientError(f"Unrecognized date: {value}. Use YYYY-MM-DD or YYYY-MM-DD HH:MM:SS.")
+
+
+_ENRICHMENT_KEYS = frozenset(
+    {
+        "category",
+        "category_name",
+        "category_type",
+        "category_color",
+        "category_image_id",
+        "wallet",
+        "wallet_name",
+        "currency",
+        "wallet_currency",
+        "labels",
+        "label",
+        "note_text",
+    }
+)
+_READ_ONLY_KEYS = frozenset({"modified", "created", "note_changed", "user_id"})
+
+
+def build_update_transaction_payload(
+    txn: dict[str, Any],
+    *,
+    category_id: Any,
+    note: str | None = None,
+) -> dict[str, Any]:
+    """Build a ``wallet-update-transaction`` body from an existing row.
+
+    Copies the original API fields (amount, date, wallet, note, foreign-currency
+    values, hashtags, timezone) and overlays only the requested category/note.
+    Enrichment fields added by this adapter are stripped so they are not written
+    back as if they were Spendee columns.
+    """
+
+    payload = _without_enrichment(txn)
+    for key in _READ_ONLY_KEYS:
+        payload.pop(key, None)
+
+    raw_id = payload.get("id") or payload.get("transaction_id") or txn.get("id") or txn.get("transaction_id")
+    payload["id"] = _preserve_id(raw_id, kind="transaction")
+    wallet_id = payload.get("wallet_id") or payload.get("walletId") or txn.get("wallet_id") or txn.get("walletId")
+    payload["wallet_id"] = _preserve_id(wallet_id, kind="wallet")
+    payload["current_wallet"] = payload.get("current_wallet") or payload["wallet_id"]
+    payload["category_id"] = _preserve_id(category_id, kind="category") if category_id not in (None, "") else category_id
+    payload["amount"] = txn.get("amount") if "amount" not in payload else payload["amount"]
+    if note is not None:
+        payload["note"] = note
+    elif "note" not in payload and txn.get("note") is not None:
+        payload["note"] = txn.get("note")
+    if "hashtags" not in payload:
+        payload["hashtags"] = txn.get("hashtags") if txn.get("hashtags") not in (None,) else {}
+    start_date = payload.get("start_date") or txn.get("start_date") or txn.get("date")
+    if start_date is not None:
+        payload["start_date"] = _payload_start_date(start_date)
+    for key in ("repeat", "reminder"):
+        if key not in payload:
+            payload[key] = txn.get(key) or "never"
+    for key in ("foreign_currency", "foreign_amount", "foreign_rate"):
+        if key not in payload and key in txn:
+            payload[key] = txn[key]
+    if "foreign_rate" not in payload:
+        payload["foreign_rate"] = 1
+    return payload
+
+
+def _without_enrichment(txn: dict[str, Any]) -> dict[str, Any]:
+    return {key: value for key, value in txn.items() if key not in _ENRICHMENT_KEYS}
+
+
+def _preserve_id(value: Any, *, kind: str) -> Any:
+    if value in (None, ""):
+        raise SpendeeClientError(f"Invalid {kind} id: {value}")
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return value
+
+
+def _payload_start_date(value: Any) -> Any:
+    if isinstance(value, datetime):
+        return value.strftime("%Y-%m-%d %H:%M:%S")
+    return value
+
+
+def _reject_uneditable_transaction(txn: dict[str, Any]) -> None:
+    if _is_pending(txn):
+        raise SpendeeClientError(
+            "Pending bank transactions cannot be edited until the bank posts them. Wait until is_pending is 0."
+        )
+    if str(txn.get("type") or "").upper() == "TRANSFER":
+        raise SpendeeClientError(
+            "Transfer transactions cannot be recategorised with this tool. Spendee uses a separate transfer endpoint."
+        )
+
+
+def _is_pending(txn: dict[str, Any]) -> bool:
+    value = txn.get("is_pending")
+    if value in (1, True, "1", "true", "TRUE"):
+        return True
+    return str(txn.get("status") or "").strip().lower() == "pending"
 
 
 def _unwrap_created(result: Any, *, fallback_id_keys: tuple[str, ...]) -> dict[str, Any]:
